@@ -1,12 +1,13 @@
 # The rewriter's engine-wide function patches: fixes of middleware code (Unity, Unreal, ...) that hold for every game shipping that engine code, matched by function
 # (dm/tools/nso_match.py) in every game's module of the named kind, whatever the profile and with no build ID. dm/tools/patch_nso.py applies them as it does
-# sdk_patches.py's MATCH_CUTS: to a module whose build has no CUTS, with a plain line (no red) where nothing matches, as most games ship other engines. A game's own
+# sdk_patches.py's MATCH_CUTS (and engine-wide MATCH_STUBS): with a plain line (no red) where nothing matches, as most games ship other engines. A game's own
 # patches.py holds what only that game needs; sdk_patches.py holds Nintendo's SDK. Profiles can also import a shared rule to opt in.
 
 import struct
 
 import nso_asm
 from loader_census import adrp, got_values, ldr64
+from monolith_fps import REVIEWED as monolith_intervals
 from nso_match import MatchError
 
 
@@ -90,6 +91,108 @@ lets_go_frame_period_binding = [{
 }]
 
 
+def check_sword_shield_period_table(module, start):
+    image = module.image
+    pointers = got_values(image)
+
+    def relocated_load(pc, register):
+        page_word, load_word = struct.unpack_from('<II', image, pc)
+        page = adrp(page_word, pc)
+        load = ldr64(load_word)
+        if page is None or load is None or page[0] != register or load[:2] != (register, register):
+            return 0
+        return pointers.get(page[1] + load[2], 0)
+
+    # The constructor installs the scheduler vtable at +0x118, and both app
+    # selectors dispatch through its second entry. Code fingerprints alone
+    # cannot check indirect callees or the relocated table they read.
+    vtable = relocated_load(start + 0x140, 9)
+    setter = pointers.get(vtable + 0x18, 0)
+    store = pointers.get(vtable + 0x20, 0)
+    # The setter indexes the table by w2 and dispatches to the store, which
+    # writes x2 into the slot selected by w1 (16-byte stride).
+    if (not module.text_end <= vtable <= len(image) - 0x28
+            or not 0 < setter <= module.text_end - 24
+            or not 0 < store <= module.text_end - 12
+            or image[setter + 8:setter + 24] != bytes.fromhex('02d962f8 080040f9 030940f9 60001fd6')
+            or image[store:store + 12] != bytes.fromhex('08d0218b 020900f9 c0035fd6')):
+        raise MatchError('the scheduler period setter or its store does not match')
+    table = relocated_load(setter, 8)
+    periods = struct.pack('<QQ', 16_666_667, 33_333_334)
+    if table < module.text_end or image[table:table + len(periods)] != periods:
+        raise MatchError('the first two scheduler periods are not 16,666,667 and 33,333,334 ns')
+
+
+# Both profiles opt in. Initialize both periods before the app can select
+# them again, then select the existing 60 Hz entry for each slot.
+sword_shield_scheduler = {
+    'name': 'Pokémon Sword and Shield 60 Hz scheduler',
+    'functions': [
+        {
+            'size': 0x3d8,
+            'fingerprints': ['bba2a1a33bbf5132b3399a5af36ff789bae05dc21b802bb57fb4320c06235460'],
+            'check': check_sword_shield_period_table,
+            'cuts': [(0x104, 'c90a9452893fa072', '69058a52c91fa072', 'initialize both scheduler periods to 16,666,667 ns')],
+        },
+        {
+            # Slot 0 determines the requested NVN present interval.
+            'size': 0x18,
+            'fingerprints': ['17049856cc31953040a4ccaa7b9b1748f10c1bc2ad398056b5e876c873b7a23d'],
+            'cuts': [(0xc, 'e2030032', '02008052', 'select the 60 Hz period for presentation')],
+        },
+        {
+            # Slot 1 supplies the update period in the existing 30 Hz animation units.
+            'size': 0x18,
+            'fingerprints': ['d7d4852003ea66eec39133cff3488bc94c596299dea9741185c9ad59d9b57515'],
+            'cuts': [(0x10, 'e2030032', '02008052', 'select the 60 Hz period for updates')],
+        },
+    ],
+}
+
+sword_shield_scheduler_binding = [{
+    'what': sword_shield_scheduler['name'], 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+    'checked': 'Sword and Shield 1.0.0 and 1.3.2 match all three functions and both period table entries. Let’s Go, Pikachu! 1.0.2 has different app selectors and a different presentation routine',
+    'why': 'The two games select both periods in their application code. Their engine uses the existing table to pace presentation and scale updates. The three changes apply together.',
+}]
+
+
+# Trinity's refreshRate default is FPS30 (1) when the configuration has no
+# value. Select FPS60 (0) on that path. The game uses the same setting for the
+# initial NVN interval and its frame clocks. Explicit config values take the
+# other branch. Both parser layouts have the same fallback instruction.
+trinity_refresh_rate = [
+    {'name': 'Trinity 60 fps refresh rate', 'size': size, 'fingerprints': [fingerprint],
+     'cuts': [(0x3e0, '28008052', '08008052', 'default refreshRate to FPS60')]}
+    for size, fingerprint in (
+        (2824, '895e8ea3bfca304a45d6c32dc8fa6e0d3fa7a89e4cc5d1f3fe6401675f863eaa'),
+        (2768, 'acc4988bc1d3552528238b5c3054e43d41a968f151b2841067c7f807e3d43637'),
+    )
+]
+
+
+# Both SONIC FORCES profiles opt in. Select divisor 1 at startup and on the
+# loading event to render after each 1/60 s update. Keep the engine's clock
+# and its scene rate setter.
+sonic_forces_render_divisor = {
+    'name': 'SONIC FORCES 60 fps render cadence',
+    'functions': [
+        {'size': 0x190,
+         'fingerprints': ['2d5627557df471674b783c04ea9a975b80ec0d5b1d608ed554044243ff3d0805',
+                          'd07fad55c21b4af52ce8a564de98abb8b7e00ed55668a2b37b84d5123ef5ae8c'],
+         'cuts': [(0xe4, 'e8031f32', 'e8030032', 'Start with one update per render')]},
+        {'size': 0xb4,
+         'fingerprints': ['d698a698b2dd9e8f066e5019a2d22f410c5ff98639876d870425a000ffa7854e'],
+         'cuts': [(0x48, 'e1031f32', 'e1030032', 'Keep one update per render at load')]},
+    ],
+}
+
+sonic_forces_render_binding = [{
+    'what': sonic_forces_render_divisor['name'], 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+    'checked': 'Both functions matched in 1.0.0 and 1.1.0. The call sites, divisor stores and 1.1.0 runtime cadence were checked on release 0100111004460000',
+    'why': 'The title selects the render divisor in its own startup and loading event. The host already honors its one-refresh present interval.',
+}]
+
+
 # Both METAL GEAR SOLID: Peace Walker - Master Collection Version Program 1 profiles (Western 010099801C4FA001 and Japanese 0100C6F01C4F8001)
 # import this rule through their MATCH_STUBS.
 #
@@ -169,6 +272,60 @@ peace_walker_render_thread_sync_binding = [{
 }]
 
 
+def _bf2_camera_step(ctx):
+    """Keep the 30 Hz stick sensitivity at the native 60 Hz interval."""
+    setter = ctx.others['Monolith interval setter']
+    if setter is None:
+        return
+    interval = ctx.address(setter)  # GOT slot for the live interval
+    assert interval % 8 == 0
+    angular_step = ctx.base + 0x8b4
+    ctx.site(angular_step, '2909201e')  # fmul s9, s9, s0
+
+    # The camera still uses a 1/30 s step after applying its stick curve and gain.
+    # x9, s2 and the condition flags are dead here. x8 must keep its page.
+    step = ctx.here()
+    ctx.emit(0x1e200929)  # fmul s9, s9, s0
+    ctx.emit(nso_asm.ADRP(9, ctx.here(), interval))
+    ctx.emit(nso_asm.LDRX(9, 9, (interval & 0xfff) // 8))
+    ctx.emit(0xb9400129)  # ldr w9, [x9]
+    ctx.emit(0x7100053f)  # cmp w9, #1
+    ctx.emit(nso_asm.BEQ(ctx.here(), ctx.here() + 16) | 1)  # b.ne to the return branch
+    ctx.emit(0x1e2c1002)  # fmov s2, #0.5
+    ctx.emit(0x1e220908)  # fmul s8, s8, s2
+    ctx.emit(0x1e220929)  # fmul s9, s9, s2
+    ctx.emit(nso_asm.B(ctx.here(), angular_step + 4))
+    ctx.put(angular_step, [nso_asm.B(angular_step, step)], 'player camera: scale yaw and pitch for a one-vsync interval')
+    ctx.fps_ready = True
+
+
+_bf2_interval_setter = next(impl.setter for impl in monolith_intervals if impl.name == 'Monolith 2')
+
+# The orbit routine has one direct caller in each reviewed build. The camera is BF2 game code,
+# so the Xenoblade Chronicles 2 and standalone Torna profiles opt in to this rule.
+bf2_camera_step = {
+    'name': 'player camera angular step follows the native interval', 'size': 0xa34,
+    'fingerprints': ['04a145b5853efe2040c4dcb9fb5c741ea10f6d10fbcbd398867e4c9568a8702e',
+                     'b47e67d45060ecbebb27a7153f59fcb0da35cca81684a7c0a0e8eb215447bd14',
+                     '758916545f0c04b13cc101de759bc20ef19bc5421a5475bbf7c5db34e107b001',
+                     '9717027db79c45a8bec9e2e7c9d7238bef4c7a70c76783df00c1339ec56a368f'],
+    'stub': _bf2_camera_step, 'fps_required': True,
+    'called_by': {'size': 0x984, 'call': 0x1b8,
+                  'fingerprints': ['e5a39964238bf0f62bac60f46fd528b2cd23df00d4b38e066da1a1aa2fcdd5b5',
+                                   '1c973ce2414271e2f8653713ca148fc801eea8337704259aa95c45540b98ce99',
+                                   'bb539f22f8095c1dbdf9f8f3a31627cd808abffe0a1043520307b1ae94467705',
+                                   '2f3f27cca5de3f79f0f863293700570ede9ff55fca500f8fa86a0c2147157330']},
+    'others': {'Monolith interval setter': {'size': _bf2_interval_setter.size,
+                                           'fingerprints': [_bf2_interval_setter.fingerprint]}},
+}
+bf2_camera_binding = [
+    {'what': 'player camera angular step follows the native interval', 'now': 'game', 'goal': 'game',
+     'purpose': 'frame rate',
+     'why': 'The BF2 player camera adds its stick turn once per update using a fixed 1/30 s step. Halve yaw and pitch at a one-vsync interval.',
+     'checked': 'unique camera call, angular updates and interval setter checked in Xenoblade Chronicles 2 1.0.0/2.1.0 and Torna 1.0.0/2.0.1'},
+]
+
+
 MATCH_CUTS = {'main': [
     # Unity 2018's ThreadedStreamBuffer, the ring buffer every Unity worker thread is fed through (UnityGfxDeviceWorker, BatchDeleteObjects, ...), wakes a sleeping side with a Dekker
     # handshake on two words. The reader that finds nothing to read sets its "reader sleeping" flag (+0x118) with a store-release and loads the write position (+0x80) again before
@@ -231,4 +388,126 @@ MATCH_CUTS = {'main': [
             (0x14, 'e9035fb2', '0900a3d2', 'REDengine 3 small-block VA range: mov x9,#0x200000000 (8 GiB) → #0x18000000 (384 MiB)'),
             (0x40, 'e8035db2', '0800b2d2', 'REDengine 3 TLSF heap VA range: mov x8,#0x800000000 (32 GiB) → #0x90000000 (2.25 GiB)')]},
     ]},
+]}
+
+
+# REDengine 3 (The Witcher 3: Wild Hunt) clears its 256-bin (1,024-byte) luminance histogram SSBO with a compute shader and immediately dispatches the atomic fill into
+# the same SSBO with no nvnCommandBufferBarrier between them (it only records barrier 0x21 = ORDER_PRIMITIVES | INVALIDATE_SHADER between fill and reduce). Under NVN's
+# barrier model, Metal 4's concurrent compute encoder can overlap clear and fill, dropping histogram counts until the reducer writes NaN and eye adaptation latches max
+# exposure permanently (GitHub issue #3048, docs/reference/rendering.md#compute-histogram-clear-races-its-atomic-fill).
+# - 4.04 (0100E67012924000 v262144): ClearBuffer (0xf58c9c, size 0xbc) is a standalone void helper whose sole caller is eye adaptation (0xfe1880), and Barrier0x21
+#   (0x864d80, size 0x28) is a 0-arg void tail-call wrapper for nvnCommandBufferBarrier(cmd, 0x21). Replacing ClearBuffer's final ret (+0xb8) with b Barrier0x21 emits the
+#   missing barrier right after the compute clear with zero trampoline overhead.
+# - 3.7 (0100E67012924000 v0 main+0x1c46e70; 0100BFE00E9CA000 3.7 main+0x1c50800): ClearBuffer and the barrier call are inlined into the 0xd42c-byte eye-adaptation
+#   function. The trampoline calls nvnCommandBufferBarrier(cmd, 0x21) before dispatching the fill at +0x6f4 using the same command-buffer lookup the game uses at +0x798..+0x7cc.
+def redengine_histogram_clear_barrier_404(ctx):
+    barrier = ctx.others.get('barrier')
+    if barrier is None:
+        return
+    ctx.site(ctx.base + 0xac, 'f44f43a9fe5742a9ff030191c0035fd6')
+    ctx.site(barrier + 0x0c, '2104805200010191')
+    ctx.site(barrier + 0x1c, '020140f9fe0741f840001fd6')
+    ret_off = ctx.base + 0xb8
+    ctx.put(ret_off, [nso_asm.B(ret_off, barrier)],
+            'REDengine 3 ClearBuffer: tail-call nvnCommandBufferBarrier(0x21) after compute clear')
+
+
+def redengine_histogram_clear_barrier_37(ctx):
+    base = ctx.base
+    fill_call = base + 0x6f4
+    ctx.site(base + 0x6dc, '00555af9080040f9083540f9e1031b2ae2030032e303003200013fd6')
+    ctx.site(base + 0x798, '09e386522900a0720a5e8452096969b8290500512821aa9b096c9e52c90ea072086969f800010191')
+    ctx.site(base + 0x7c8, '2104805200013fd6')
+    device_state = ctx.address(base + 0x708)
+    barrier = ctx.address(base + 0x7c0)
+    start = ctx.here()
+    emit = ctx.emit
+
+    emit(nso_asm.STP_PRE(0, 1, 31, -0x30))
+    emit(nso_asm.STP(2, 3, 31, 0x10))
+    emit(nso_asm.STP(8, 30, 31, 0x20))
+
+    # The same current-command-buffer lookup the game uses after the fill.
+    emit(nso_asm.ADRP(8, ctx.here(), device_state))
+    emit(nso_asm.LDRX(8, 8, (device_state & 0xFFF) // 8))
+    for word in (
+        0x5286E309,  # mov w9, #0x3718
+        0x72A00029,  # movk w9, #1, lsl #16
+        0x52845E0A,  # mov w10, #0x22f0
+        0xB8696909,  # ldr w9, [x8, x9]
+        0x51000529,  # sub w9, w9, #1
+        0x9BAA2128,  # umaddl x8, w9, w10, x8
+        0x529E6C09,  # mov w9, #0xf360
+        0x72A00EC9,  # movk w9, #0x76, lsl #16
+        0xF8696908,  # ldr x8, [x8, x9]
+    ):
+        emit(word)
+    emit(nso_asm.ADDI(0, 8, 0x40))
+    emit(nso_asm.ADRP(8, ctx.here(), barrier))
+    emit(nso_asm.LDRX(8, 8, (barrier & 0xFFF) // 8))
+    emit(0x52800421)  # mov w1, #0x21
+    emit(nso_asm.BLR(8))
+
+    emit(nso_asm.LDP(8, 30, 31, 0x20))
+    emit(nso_asm.LDP(2, 3, 31, 0x10))
+    emit(nso_asm.LDP_POST(0, 1, 31, 0x30))
+    emit(nso_asm.BR(8))  # Original fill call with its arguments and return address.
+    ctx.put(fill_call, [nso_asm.BL(fill_call, start)],
+            'REDengine 3 histogram: wait for luminance histogram clear before dispatching fill')
+
+
+# Anvil's indirect culling initializer clears the instance counts through an R32F buffer image.
+# The next dispatch uses R32UI atomics on the same words. The pass records its first barrier
+# after both dispatches, so a late clear can erase the entries the culling pass appended.
+# The clear binder serves other shaders too. Patch its caller in the culling pass,
+# reusing the engine's own NVN barrier entry and command buffer immediately after the clear.
+def anvil_indirect_count_barrier(ctx):
+    clear = ctx.others['clear']
+    cull = ctx.others['cull']
+    if clear is None or cull is None:
+        return
+    clear_call = ctx.base + 0x4c
+    cull_call = ctx.base + 0x7c
+    barrier_path = clear + 0x7a0
+    ctx.site(clear_call - 0x10, 'e10313aae5031faae6031faaf70300aa')  # x19 holds the clear binder's second argument
+    ctx.site(clear_call, nso_asm.BL(clear_call, clear).to_bytes(4, 'little').hex())
+    ctx.site(cull_call, nso_asm.BL(cull_call, cull).to_bytes(4, 'little').hex())
+    ctx.site(clear + 0x590, '682e41f9150140f9')  # the binder takes x21 from *[x19 + 0x258]
+    ctx.site(barrier_path + 4, 'a00e40f908cd47f900013fd6')  # x0 = [x21 + 0x18], then load and call the barrier entry
+    barrier = ctx.address(barrier_path, barrier_path + 8)
+    entry = ctx.here()
+    ctx.emit(nso_asm.STP_PRE(31, 30, 31, -16))
+    ctx.emit(nso_asm.BL(ctx.here(), clear))
+    ctx.emit(nso_asm.LDRX(8, 19, 0x258 // 8))
+    ctx.emit(nso_asm.LDRX(8, 8))
+    ctx.emit(nso_asm.LDRX(0, 8, 0x18 // 8))
+    ctx.emit(0x52800221)  # mov w1, #0x11 (ORDER_PRIMITIVES | INVALIDATE_TEXTURE)
+    ctx.emit(nso_asm.ADRP(8, ctx.here(), barrier))
+    ctx.emit(nso_asm.LDRX(8, 8, (barrier & 0xfff) // 8))
+    ctx.emit(nso_asm.BLR(8))
+    ctx.emit(nso_asm.LDP_POST(31, 30, 31, 16))
+    ctx.emit(nso_asm.BR(30))
+    ctx.put(clear_call, [nso_asm.BL(clear_call, entry)], 'Anvil: order the indirect count clear before culling')
+
+
+MATCH_STUBS = {'main': [
+    {'name': 'Anvil indirect culling count barrier',
+     'size': 0x184,
+     'fingerprints': ['fcb56ad3ad144d1872e7934bae9e844c402ff0c0bd318de2829bc5bf11cfca4c'],
+     'stub': anvil_indirect_count_barrier,
+     'others': {
+         'clear': {'size': 0xba0, 'fingerprints': ['0a537a1205bc70d5bd9701778ee0b03935d24db8434c40e7f8b6b94ae603c5f4']},
+         'cull': {'size': 0xdd8, 'fingerprints': ['58e0b10bebc2b59cfe1b78381ecb87aa306b8d34fdc3098d964181a2ed669ba7']},
+     }},
+    {'name': 'REDengine 3 luminance histogram clear barrier',
+     'size': 0xbc,
+     'fingerprints': ['2180401065dc03ef72323e0503097ece2383ccd168dea21ab0a6c351805b5fa6'],
+     'stub': redengine_histogram_clear_barrier_404,
+     'others': {
+         'barrier': {'size': 0x28, 'fingerprints': ['5e351f6eddbbb4a8f79ce2033578d4321cbe59fe3e156f2132a456a27528fb7e']},
+     }},
+    {'name': 'REDengine 3 luminance histogram clear barrier',
+     'size': 0xd42c,
+     'fingerprints': ['fa6f9beb157e4152707c57e81bc38ae38085a05b465fc36b1e2dea1176a8155a'],
+     'stub': redengine_histogram_clear_barrier_37},
 ]}

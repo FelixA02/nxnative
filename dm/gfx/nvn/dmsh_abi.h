@@ -83,6 +83,7 @@
 // before the address B, then B plus the words from it on, at u32 2s and 2s + 1 for the binding's storage slot s (its "sbx"); only a shader with such a buffer has the table (GitHub issue #2618)
 #define DMSH_SBLEN_BANK 27
 #define DMSH_SBLEN_SLOTS 32              // storage slots of a table, two u32 each, as uint4s: 256 bytes
+#define DMSH_SBLEN_BYTES 768             // 256 bytes of bounds followed by one uint4 per slot: page table GPU address (lo, hi), first-page word bias, end word
 // The push call's word before the offset names a block of the stage group; c[24] holds block b at b * DMSH_PUSH_SIZE. Block 0 holds the group's constants. Every stage of the
 // group reads block b as bank c[DMSH_PUSH_BANK + b], which the translator maps to c[24] + b * DMSH_PUSH_SIZE (InstEmitAmpere.cs APushBlock); compute also reads block 1 where its
 // c0 layout counts it (control +0xaa, in words, right after block 0's +0xa9). The game chooses the blocks: PRAGMATA pushes 16-byte buffer entries (a 64-bit GPU address, then a
@@ -215,13 +216,15 @@
 #define DMSH_LOGIC_FC 200
 // The typed-output entry point's function constants (dm/gfx/tools/dmsh_entry.py fs_uint): bool, colour output n goes to an unsigned (DMSH_UINT_FC + n) or a signed (DMSH_SINT_FC + n)
 // integer target: main0_u returns that output as the integer vector of the same bits, and as a float where neither is set; bool, the alpha test runs (DMSH_TYPED_ALPHA_FC: its state at
-// DMSH_ALPHA_BUFFER, dmsh_alpha.py), the logic operation (DMSH_TYPED_LOGIC_FC: its state at DMSH_LOGIC_BUFFER, the targets it reads by DMSH_LOGIC_FC + n, dmsh_logic.py), and dual-source
-// blending (DMSH_TYPED_DUAL_FC: colour output 1 returned as [[color(0), index(1)]], outputs 1..7 absent). nvn_mtl.m typed_fn specializes it per pipeline's targets and fixed-function state
+// DMSH_ALPHA_BUFFER, dmsh_alpha.py), the logic operation (DMSH_TYPED_LOGIC_FC: its state at DMSH_LOGIC_BUFFER, the targets it reads by DMSH_LOGIC_FC + n, dmsh_logic.py), dual-source
+// blending (DMSH_TYPED_DUAL_FC: colour output 1 returned as [[color(0), index(1)]], outputs 1..7 absent), and depth output (DMSH_TYPED_DEPTH_FC: true keeps [[depth(...)]], false omits
+// it so classic MTLDevice pipelines can draw a depth-writing fragment shader into a pass without a depth attachment). nvn_mtl.m typed_fn specializes it per pipeline's targets and state
 #define DMSH_UINT_FC 208
 #define DMSH_SINT_FC 224
 #define DMSH_TYPED_ALPHA_FC 232
 #define DMSH_TYPED_LOGIC_FC 233
 #define DMSH_TYPED_DUAL_FC 234
+#define DMSH_TYPED_DEPTH_FC 235
 // Compute shared memory past Metal's limit (dm/gfx/tools/dmsh_rewrite.py tg_spill): a kernel whose threadgroup arrays exceed DMSH_TG_MAX bytes takes them from a device buffer at this compute
 // buffer index, one slice of the reflection's tg_spill bytes per workgroup, at the workgroup's index in the whole grid (nvn_mtl.m dispatch binds a slice for every workgroup of the dispatch)
 #define DMSH_TG_SLOT 30

@@ -121,6 +121,7 @@ def sources(roots):
 #   · the compatibility colour declared as a plain varying, `out vec4 gl_FrontColor;` in the vertex shader and `in vec4 gl_Color;` in the fragment shader (DOOM 3): NVIDIA links the two
 #     as GL's fixed pipeline does, so both become one varying, dm_Color, which the host matches by name;
 #   · `sampler` as a name (DOOM 3's helpers take `sampler2D sampler`): a reserved word in Vulkan GLSL, an ordinary name in OpenGL's;
+#   · a shader's own function named as a newer GLSL built-in (desktop 1.10–1.30: trunc, etc.) or a Metal sampling option type (bias, level, ...): renamed to a collision-free dm_ name;
 #   · empty declarations (`;`) at file scope (Mega Man Legacy Collection's `};` after main; Mark of the Ninja: Remastered's semicolon-terminated macros called with `;`, producing `;;`):
 #     glslang allows empty file-scope declarations only from desktop GLSL 4.60 on (never in ES), while NVIDIA accepts them in any version. A struct's, interface block's, or initializer's
 #     `};` ends its declaration and stays (only a `{` opened right after `)` at file scope is a function body); `;;` inside a function body is an empty statement and stays
@@ -192,10 +193,29 @@ def rename_identifier(t, name, base, renamed, keep_calls=False):
     renamed[new] = name
     return re.sub(pattern, new, t)
 
-def fixups(t, stage, renamed=None):
+# Names of Metal sampling option types (metal::bias, metal::level, ...): SPIRV-Cross keeps a shader's own function name, making calls ambiguous in MSL.
+METAL_CLASH = ('bias', 'level', 'gradient2d', 'gradient3d', 'gradientcube', 'min_lod_clamp')
+# Built-ins added in GLSL 1.30–1.40: desktop GLSL 1.10–1.30 shaders may define helpers with these names (30XX defines trunc), which clash after promotion to 4.50 core.
+NEWER_BUILTINS = ('trunc', 'round', 'roundEven', 'isnan', 'isinf', 'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh', 'determinant', 'inverse', 'floatBitsToInt', 'intBitsToFloat')
+
+def rename_user_functions(t, names):
+    """Rename shader-defined functions in `names` (declarations, definitions, and calls) to collision-free dm_ names."""
+    used = None
+    for name in names:
+        decl = rf'^[ \t]*(?!(?:return|else|case|do|if|for|while|switch)\b)(?:(?:highp|mediump|lowp)\s+)?[A-Za-z_]\w*\s+{name}\s*\([^;{{}}]*\)\s*[{{;]'
+        if not re.search(decl, t, flags=re.M): continue
+        if used is None: used = set(re.findall(r'\b\w+\b', t))
+        new, i = f'dm_{name}', 0
+        while new in used: i += 1; new = f'dm_{name}_{i}'
+        used.add(new)
+        t = re.sub(rf'(?<!\.)\b{name}\b(?=\s*\()', new, t)
+    return t
+
+def fixups(t, stage, renamed=None, desktop_legacy=False):
     if renamed is None: renamed = {}
     t = empty_declarations(t)
     for a, b in OLD_TEX: t = re.sub(a, b, t)
+    t = rename_user_functions(t, METAL_CLASH + (NEWER_BUILTINS if desktop_legacy else ()))
     t = re.sub(BUILTIN_DECL, '', t, flags=re.M)
     t = rename_identifier(t, 'sampler', 'dm_sampler', renamed)
     if stage == 'vert': t = own_name(t, r'^[ \t]*out\s+vec4\s+gl_FrontColor\s*;', 'gl_FrontColor', 'dm_Color', 'out vec4 dm_Color;')
@@ -205,12 +225,11 @@ def fixups(t, stage, renamed=None):
     return variable_offsets(t, stage)
 
 # All GLSL texture functions taking a texel offset: {name: {arg_count: offset_arg_index}}.
-# texelFetchOffset takes 4 args normally (s, P, lod, offset) and 3 on desktop sampler2DRect (s, P, offset).
 OFFSET_ARGS = {
     'textureOffset': {3: 2, 4: 2},
     'textureLodOffset': {4: 3},
     'textureGradOffset': {5: 4},
-    'texelFetchOffset': {3: 2, 4: 3},
+    'texelFetchOffset': {4: 3},
     'textureProjOffset': {3: 2, 4: 2},
     'textureProjLodOffset': {4: 3},
     'textureProjGradOffset': {5: 4},
@@ -266,7 +285,7 @@ def const_names(decls):
 
 def offset_helpers(used, stage, desktop, prefix):
     """Generate overloaded GLSL helper functions for the offset families in `used`. Letting glslang resolve overloads covers every sampler declaration shape (arrays, structs,
-    comma lists, parameters), projective vec3/vec4 variants, desktop 1D/Rect samplers, and single-evaluation of P/lod/offset without regex type inference."""
+    comma lists, parameters), projective vec3/vec4 variants, desktop 1D samplers, and single-evaluation of P/lod/offset without regex type inference."""
     lines = []
     def add(sig, body): lines.append(f'{sig} {{ return {body}; }}')
     tri = (('', 'vec4'), ('i', 'ivec4'), ('u', 'uvec4'))
@@ -291,7 +310,7 @@ def offset_helpers(used, stage, desktop, prefix):
         ('sampler2DArrayShadow', 'float', 'vec4', 'ivec2', 'vec2', None,
          lambda sz: f'vec4(p.xy + vec2(o) / vec2({sz}.xy), p.zw)', None, (), False, False, 'ivec3(1)'),
     ]
-    if desktop:
+    if desktop:   # Vulkan SPIR-V excludes rectangle samplers, including in unused overloads (enforced by glslang 16.7)
         for sp, rt in tri:
             specs += [
                 (f'{sp}sampler1D', rt, 'float', 'int', 'float', 'int',
@@ -300,10 +319,6 @@ def offset_helpers(used, stage, desktop, prefix):
                   ('vec4', lambda sz: f'p.x / p.w + float(o) / float({sz})')), True, True, '1'),
                 (f'{sp}sampler1DArray', rt, 'vec2', 'int', 'float', 'ivec2',
                  lambda sz: f'vec2(p.x + float(o) / float({sz}.x), p.y)', 'p + ivec2(o, 0)', (), True, True, 'ivec2(1)'),
-                (f'{sp}sampler2DRect', rt, 'vec2', 'ivec2', 'vec2', 'ivec2',
-                 lambda _sz: 'p + vec2(o)', 'p + o',
-                 (('vec3', lambda _sz: 'p.xy / p.z + vec2(o)'),
-                  ('vec4', lambda _sz: 'p.xy / p.w + vec2(o)')), False, False, None),
             ]
         specs += [
             ('sampler1DShadow', 'float', 'vec3', 'int', 'float', None,
@@ -311,13 +326,10 @@ def offset_helpers(used, stage, desktop, prefix):
              (('vec4', lambda sz: f'vec3(p.x / p.w + float(o) / float({sz}), p.y / p.w, p.z / p.w)'),), True, True, '1'),
             ('sampler1DArrayShadow', 'float', 'vec3', 'int', 'float', None,
              lambda sz: f'vec3(p.x + float(o) / float({sz}.x), p.yz)', None, (), True, True, 'ivec2(1)'),
-            ('sampler2DRectShadow', 'float', 'vec3', 'ivec2', 'vec2', None,
-             lambda _sz: 'vec3(p.xy + vec2(o), p.z)', None,
-             (('vec4', lambda _sz: 'vec3(p.xy / p.w + vec2(o), p.z / p.w)'),), False, False, None),
         ]
     for sam, rt, pt, ot, gt, ft, coord, fexpr, projs, has_lod, has_bias, lod_one in specs:
         sz0 = 'textureSize(s, 0)'
-        szl = f'max(textureSize(s, max(int(l), 0)), {lod_one})' if lod_one else sz0
+        szl = f'max(textureSize(s, max(int(l), 0)), {lod_one})'
         if 'textureOffset' in used:
             add(f'highp {rt} {prefix}textureOffset(highp {sam} s, highp {pt} p, highp {ot} o)', f'texture(s, {coord(sz0)})')
             if stage == 'frag' and has_bias:
@@ -327,10 +339,7 @@ def offset_helpers(used, stage, desktop, prefix):
         if 'textureGradOffset' in used:
             add(f'highp {rt} {prefix}textureGradOffset(highp {sam} s, highp {pt} p, highp {gt} dx, highp {gt} dy, highp {ot} o)', f'textureGrad(s, {coord(sz0)}, dx, dy)')
         if 'texelFetchOffset' in used and ft is not None:
-            if '2DRect' in sam:
-                add(f'highp {rt} {prefix}texelFetchOffset(highp {sam} s, highp {ft} p, highp {ot} o)', f'texelFetch(s, {fexpr})')
-            else:
-                add(f'highp {rt} {prefix}texelFetchOffset(highp {sam} s, highp {ft} p, highp int l, highp {ot} o)', f'texelFetch(s, {fexpr}, l)')
+            add(f'highp {rt} {prefix}texelFetchOffset(highp {sam} s, highp {ft} p, highp int l, highp {ot} o)', f'texelFetch(s, {fexpr}, l)')
         for ppt, pcoord in projs:
             if 'textureProjOffset' in used:
                 add(f'highp {rt} {prefix}textureProjOffset(highp {sam} s, highp {ppt} p, highp {ot} o)', f'texture(s, {pcoord(sz0)})')
@@ -562,7 +571,7 @@ def translate(src, stage, key, tmp):
     pre = re.sub(r'^#version[ \t]+300[ \t]+es\b', '#version 310 es', pre, count=1)
     if legacy: pre = strip_legacy_precision(pre, desktop=desktop_legacy)
     if desktop_legacy: pre = legacy_desktop_io(pre, stage)
-    fixed = fixups(pre, stage, renamed)
+    fixed = fixups(pre, stage, renamed, desktop_legacy=desktop_legacy)
     open(g, 'w').write(fixed)
     r = subprocess.run(['glslangValidator', '-V', '-R', '--aml', '--amb', '-q', '-S', stage, g, '-o', spv], capture_output=True, text=True)
     if r.returncode: return 'glslang: ' + ' | '.join(l for l in (r.stdout + r.stderr).splitlines() if 'ERROR' in l and 'compilation' not in l)[:400]
