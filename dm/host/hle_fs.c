@@ -19,6 +19,7 @@
 #include <sys/clonefile.h>
 #include <sys/xattr.h>
 #include "romfs_image.h"
+#include "programs_tsv.h"
 #include "arh1.h"
 #include <ctype.h>
 #include <fts.h>
@@ -26,6 +27,7 @@
 
 #define RES_PATH_NOT_FOUND 0x202u      // fs module 2, description 1
 #define RES_PATH_EXISTS    0x402u      // fs module 2, description 2
+#define RES_MOUNT_NAME_EXISTS 0x7802u  // fs module 2, description 60: ResultMountNameAlreadyExists
 #define RES_TARGET_LOCKED  0xE02u      // fs module 2, description 7: ResultTargetLocked
 #define RES_RENAME_OTHER_FS 0x2F2402u  // fs module 2, description 6034: ResultRenameToOtherFileSystem
 #define RES_INVALID_SIZE      0x2F5C02u // fs module 2, description 6062: ResultInvalidSize
@@ -233,9 +235,10 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
         const mount_t *m = &g_mnt[i];
         const char *backing = m->commit[0] ? m->commit : m->dir;
         if (mnt_named(m, name)) {
-            // Repeating the same mount is harmless, but a different target
-            // under this name must not silently resolve to the old mount.
-            Result r = !strcmp(backing, dir) && m->ro == ro && m->immutable == immutable ? RES_OK : RES_PATH_EXISTS;
+            // A second save caller does not own the first caller's mount.
+            // Returning success would let either caller unmount the active transaction.
+            Result r = RES_MOUNT_NAME_EXISTS;
+            if (!txn) r = !strcmp(backing, dir) && m->ro == ro && m->immutable == immutable ? RES_OK : RES_PATH_EXISTS;
             pthread_mutex_unlock(&g_lock); return r;
         }
         if (strcmp(backing, dir)) continue;
@@ -533,7 +536,6 @@ static int host_path_ex(const char *p, char *out, size_t n, int *ro, int create)
     }
     errno = ENOENT; return 0;
 }
-static int host_path(const char *p, char *out, size_t n, int *ro) { return host_path_ex(p, out, n, ro, 0); }
 static int set_guest_name(const char *hp, const char *path) {
     char fwd[1024]; path = fwd_slashes(path, fwd, sizeof fwd);
     const char *end = path + strlen(path); while (end > path && end[-1] == '/') end--;
@@ -2518,12 +2520,13 @@ HLE_FORCE("_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE", "fsp-srv → close
 
 // ---------- Overloads from newer SDKs (SDK 16: MountRom without a cache, ReadFile without the bytes-read output / with read options, directory entry count) ----------
 HLE_FORCE("_ZN2nn2fs8MountRomEPKc", "fsp-srv; rom → host RomFS directory (overload without the cache arguments)", Result, h_fs_MountRom1, const char *name) { return h_fs_MountRom(name, NULL, 0); }
-// SDK 19 (Metroid Prime 4: Beyond): MountRom and QueryMountRomCacheSize with an int after the first argument, the index of a program of the application (fsp-srv
-// OpenDataStorageByProgramIndex): any program can mount another's RomFS. A Switch 2 Edition of a Switch 1 game is one application of two programs, and the Switch 2 program's own
-// RomFS holds a few files: Super Mario Bros. Wonder's mounts the Switch 1 program's, index 0, as content: and its upgrade add-on as aocup: (issue/PR #2692).
-// The other programs' RomFS images are <index>.img in DM_ROMFS_PROGRAMS, by default the folder romfs_programs beside DM_ROMFS (scripts/pack_nup.py writes them, the app carries them
-// beside its RomFS). The current program's index uses DM_ROMFS directly. For other indices, keep the fallback for builds with only this program's image.
+// MountRom and QueryMountRomCacheSize with an int after the first argument, the index of a program of the application (fsp-srv OpenDataStorageWithProgramIndex, HOS 7.0.0+;
+// first hooked for Metroid Prime 4: Beyond on SDK 19, also used by SDK 17.5.3 ROMANCE OF THE THREE KINGDOMS 8 REMAKE program 1 mounting program 0 as "rom0"): any program can
+// mount another's RomFS. Single-program NUPs (Switch 2 Editions, scripts/pack_nup.py) place the other programs' images as <index>.img in DM_ROMFS_PROGRAMS (default romfs_programs
+// beside DM_ROMFS). Multi-program apps carry every program's RomFS in DM_PROGRAMS (programs.tsv on Mac and iOS), so a sibling index resolves directly to its DM_ROMFS without
+// duplicating multi-GB images. The current program's index uses DM_ROMFS directly. For other indices, keep the fallback for builds with only this program's image and always log red.
 static int program_romfs(int idx, char *out, size_t n) {
+    if (idx < 0) return 0;
     char b[1024], dir[1100]; const char *e = getenv("DM_ROMFS_PROGRAMS");
     if (e && *e) snprintf(dir, sizeof dir, "%s", e);
     else {
@@ -2533,16 +2536,18 @@ static int program_romfs(int idx, char *out, size_t n) {
         snprintf(dir, sizeof dir, "%.*sromfs_programs", k, rom);
     }
     struct stat st;
-    return idx >= 0 && snprintf(out, n, "%s/%d.img", dir, idx) < (int)n && !stat(out, &st) && S_ISREG(st.st_mode);
+    if (snprintf(out, n, "%s/%d.img", dir, idx) < (int)n && !stat(out, &st) && S_ISREG(st.st_mode)) return 1;
+    if (dm_programs_lookup(idx, "DM_ROMFS", out, n) && !stat(out, &st) && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return 1;
+    return 0;
 }
-HLE_FORCE("_ZN2nn2fs8MountRomEPKciPvm", "fsp-srv; rom of the program with this index → its RomFS image (romfs_programs/<index>.img beside DM_ROMFS), else this program's", Result, h_fs_MountRomIdx, const char *name, int idx, void *cache, size_t sz) {
+HLE_FORCE("_ZN2nn2fs8MountRomEPKciPvm", "fsp-srv; rom of the program with this index → its RomFS (romfs_programs/<index>.img or DM_PROGRAMS), else this program's", Result, h_fs_MountRomIdx, const char *name, int idx, void *cache, size_t sz) {
     if (idx == (int)(DM_GAME_PROGRAM_ID & 0xfff)) return h_fs_MountRom(name, cache, sz);
     char img[1200];
     if (program_romfs(idx, img, sizeof img)) { dm_thread_service_request(); return mount(name, img, 1); }   // mount_ex logs it
-    if (idx) LOG("[RED] fs::MountRom(%s, program index %d): no RomFS image of program %d beside this program's (romfs_programs/%d.img): this program's own", name, idx, idx, idx);
+    LOG("[RED] fs::MountRom(%s, program index %d): no RomFS of program %d (romfs_programs/%d.img or DM_PROGRAMS): this program's own", name, idx, idx, idx);
     return h_fs_MountRom(name, cache, sz);
 }
-HLE_FORCE("_ZN2nn2fs22QueryMountRomCacheSizeEPmi", "fsp-srv; the cache gets only the minimum size (SDK 19 overload with an index)", Result, h_fs_QueryRomCacheIdx, size_t *out, int idx) { (void)idx; return h_fs_QueryRomCache(out); }
+HLE_FORCE("_ZN2nn2fs22QueryMountRomCacheSizeEPmi", "fsp-srv; the cache gets only the minimum size (overload with a program index)", Result, h_fs_QueryRomCacheIdx, size_t *out, int idx) { (void)idx; return h_fs_QueryRomCache(out); }
 // ReadFile without the bytes-read output: the read must be complete; a short read (past the end of file) is returned as a failure
 HLE_FORCE("_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm", "fsp-srv → pread(2), must read in full", Result, h_fs_ReadFileExact, uint64_t h, int64_t off, void *buf, size_t sz) {
     size_t got = 0; Result r = h_fs_ReadFile(&got, h, off, buf, sz);

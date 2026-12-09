@@ -2215,10 +2215,16 @@ int main(void) {
         P(nvnMemoryPoolFinalize)(&mp);
     }
 
-    {   // STORM 3 records uploads, then reinitializes the texture on the same storage with fewer mips before submitting.
-        enum { LEVEL0_BYTES = 2048, LEVEL1_BYTES = 512, UPLOAD_BYTES = LEVEL0_BYTES + LEVEL1_BYTES };
-        static uint8_t storage[16384] __attribute__((aligned(16384)));
-        static uint8_t transfer[16384] __attribute__((aligned(16384)));
+    // STORM 3 records uploads, then reinitializes the texture on the same storage with fewer mips before submitting. STORM 4 does the same with its uncompressed BGR565 character maps.
+    for (int fi = 0; fi < 2; fi++) {
+        static const struct { NVNformat format; size_t level0, level1; const char *what; } F[] = {
+            {NVN_FORMAT_RGBA_DXT1, 2048, 512, "a truncated BC1 texture retains the uploads to its first two mips"},
+            {NVN_FORMAT_BGR565, 8192, 2048, "a truncated BGR565 texture retains the uploads to its first two mips"},
+        };
+        const size_t LEVEL0_BYTES = F[fi].level0, UPLOAD_BYTES = F[fi].level0 + F[fi].level1;
+        static uint8_t storage[32768] __attribute__((aligned(16384)));
+        static uint8_t transfer[32768] __attribute__((aligned(16384)));
+        memset(transfer, 0, sizeof transfer);
         NVNmemoryPoolBuilder pb;
         NVNmemoryPool texture_pool, transfer_pool;
         P(nvnMemoryPoolBuilderSetDevice)(&pb, &dev); P(nvnMemoryPoolBuilderSetDefaults)(&pb);
@@ -2230,20 +2236,20 @@ int main(void) {
         NVNtextureBuilder tb;
         NVNtexture t = {0};
         P(nvnTextureBuilderSetDevice)(&tb, &dev); P(nvnTextureBuilderSetDefaults)(&tb);
-        P(nvnTextureBuilderSetSize2D)(&tb, 64, 64); P(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_RGBA_DXT1);
+        P(nvnTextureBuilderSetSize2D)(&tb, 64, 64); P(nvnTextureBuilderSetFormat)(&tb, F[fi].format);
         P(nvnTextureBuilderSetStorage)(&tb, &texture_pool, 0); P(nvnTextureBuilderSetLevels)(&tb, 4);
         P(nvnTextureInitialize)(&t, &tb);
         NVNtextureView mip;
         NVNcopyRegion region0 = {0, 0, 0, 64, 64, 1}, region1 = {0, 0, 0, 32, 32, 1};
         P(nvnTextureViewSetDefaults)(&mip); P(nvnTextureViewSetLevels)(&mip, 1, 1);
-        NVNbufferAddress src = (NVNbufferAddress)transfer, dst = src + 8192;
+        NVNbufferAddress src = (NVNbufferAddress)transfer, dst = src + 16384;
         STORE_RUN(P(nvnCommandBufferCopyBufferToTexture)(&cb, src, &t, NULL, &region0, 0);
                   P(nvnCommandBufferCopyBufferToTexture)(&cb, src + LEVEL0_BYTES, &t, &mip, &region1, 0);
                   P(nvnTextureBuilderSetLevels)(&tb, 2);
                   P(nvnTextureInitialize)(&t, &tb));
         STORE_RUN(P(nvnCommandBufferCopyTextureToBuffer)(&cb, &t, NULL, &region0, dst, 0);
                   P(nvnCommandBufferCopyTextureToBuffer)(&cb, &t, &mip, &region1, dst + LEVEL0_BYTES, 0));
-        EXPECT("a truncated BC1 texture retains the uploads to its first two mips", 0, memcmp(transfer, transfer + 8192, UPLOAD_BYTES) != 0);
+        EXPECT(F[fi].what, 0, memcmp(transfer, transfer + 16384, UPLOAD_BYTES) != 0);
         P(nvnTextureFinalize)(&t);
         P(nvnMemoryPoolFinalize)(&texture_pool);
         P(nvnMemoryPoolFinalize)(&transfer_pool);
@@ -2440,6 +2446,20 @@ int main(void) {
         EXPECT("1,048,576 R32 elements: 64 rows", 1, nvn_tbuf_rows(1048576, 4, 64, &w, &h, &row) && w == 16384 && h == 64 && row == 65536);
         EXPECT("no elements: no rows", 0, nvn_tbuf_rows(0, 4, 64, &w, &h, &row));
         EXPECT("several rows whose alignment would break the wrapped address: refused", 0, nvn_tbuf_rows(20000, 4, 3, &w, &h, &row));
+    }
+
+    // 9. DM_SLOWFRAME parsing (slow_on): unset, empty, 0 and off keep it disabled; 1 and on enable it
+    {
+        const char *prev = getenv("DM_SLOWFRAME");
+        char saved[64]; int had = prev != NULL; if (had) strlcpy(saved, prev, sizeof saved);
+        unsetenv("DM_SLOWFRAME"); g_slow = -1; EXPECT("DM_SLOWFRAME unset is off", 0, slow_on());
+        setenv("DM_SLOWFRAME", "", 1); g_slow = -1; EXPECT("DM_SLOWFRAME empty is off", 0, slow_on());
+        setenv("DM_SLOWFRAME", "0", 1); g_slow = -1; EXPECT("DM_SLOWFRAME=0 is off", 0, slow_on());
+        setenv("DM_SLOWFRAME", "off", 1); g_slow = -1; EXPECT("DM_SLOWFRAME=off is off", 0, slow_on());
+        setenv("DM_SLOWFRAME", "1", 1); g_slow = -1; EXPECT("DM_SLOWFRAME=1 is on", 1, slow_on());
+        setenv("DM_SLOWFRAME", "on", 1); g_slow = -1; EXPECT("DM_SLOWFRAME=on is on", 1, slow_on());
+        if (had) setenv("DM_SLOWFRAME", saved, 1); else unsetenv("DM_SLOWFRAME");
+        g_slow = -1;
     }
 
     printf("== %d checks, %d failed ==\n", g_n, g_fail);

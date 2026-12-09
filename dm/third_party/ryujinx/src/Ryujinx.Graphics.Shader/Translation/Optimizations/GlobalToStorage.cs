@@ -345,7 +345,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 }
             }
 
-            BuildRawCoalesceGroups(gtsContext, blocks);
+            // Apple's M1/M2 (G13/G14) mesh backend miscompiles coalesced raw loads (dmsh_raw_base) even with the 1-entry cache
+            // and optnone (#3524: Ocarina of Time f85bb2e8d78b864c flat distant trees), while compute/graphics stages stay clean.
+            // Skip raw load coalescing on native Ampere task/mesh stages (QueryAmpereStageMemory() != null).
+            if (gpuAccessor.QueryAmpereStageMemory() == null)
+            {
+                BuildRawCoalesceGroups(gtsContext, blocks);
+            }
             gtsContext.TwoEntryRawCache = CountRawLookupSites(gtsContext, blocks) >= 2;
 
             foreach (BasicBlock block in blocks)
@@ -806,7 +812,24 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             HashSet<PhiNode> visited = [];
             List<uint> targetCbs = [];
             raw = false;
-            bool untraced = false;   // nxnative: a source of the address traced to no storage buffer (below)
+            bool untraced = false;   // nxnative: at least one source needs a raw pool lookup
+
+            void AddTarget(SearchResult result)
+            {
+                // A plain pointer in a game's uniform buffer has no size word by contract. Using the next
+                // word as its size can make this range claim an address from a different buffer.
+                if (!result.Handle && !IsAddressCb(result.SbCbSlot))
+                {
+                    untraced = true;
+                    return;
+                }
+
+                uint targetCb = PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset, result.Handle);
+                if (!targetCbs.Contains(targetCb))
+                {
+                    targetCbs.Add(targetCb);
+                }
+            }
 
             Operand globalAddress = operation.GetSource(0);
 
@@ -835,7 +858,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 if (result.Found)
                 {
-                    targetCbs.Add(PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset, result.Handle));
+                    AddTarget(result);
                 }
             }
 
@@ -850,12 +873,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                     if (result.Found)
                     {
-                        uint targetCb = PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset, result.Handle);
-
-                        if (!targetCbs.Contains(targetCb))
-                        {
-                            targetCbs.Add(targetCb);
-                        }
+                        AddTarget(result);
                     }
                     else if (phiSource.AsgOp is PhiNode phi2)
                     {
@@ -1133,8 +1151,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 return context.Load(StorageKind.StorageBuffer, mapBinding, Const(0), context.IAdd(entry, Const(word)));
             }
 
-            int[] cache = resourceManager.GetRawCacheMemory(gtsContext.HasGlobalWrite);
+            // Allocate Slot B (cache2) before Slot A (cache) so SPIR-V / MSL declares Slot B's locals first.
+            // LLVM SROA promotes locals in declaration order, placing Slot B PHIs ahead of Slot A PHIs so the cold-miss
+            // FIFO shift (Slot B = old Slot A; Slot A = new) has no write-before-read parallel-copy hazard in Apple's
+            // G13/G14 backend (#3524: Ocarina of Time ac2f3feb11427426 / 4c7d6be5a7717c8d) and emits fewer copy moves on M1-M6.
             int[] cache2 = gtsContext.TwoEntryRawCache ? resourceManager.GetRawCacheMemory2(gtsContext.HasGlobalWrite) : null;
+            int[] cache = resourceManager.GetRawCacheMemory(gtsContext.HasGlobalWrite);
             Operand baseLo = context.Load(StorageKind.LocalMemory, cache[0]);
             Operand baseHi = context.Load(StorageKind.LocalMemory, cache[1]);
             Operand span = context.Load(StorageKind.LocalMemory, cache[2]);
@@ -1438,17 +1460,113 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             public readonly Operand BaseLo;
             public readonly Operand BaseHi;
             public readonly Operand DynOff;
+            public readonly bool IsBindlessHandle;
 
-            public RawBaseKey(Operand baseLo, Operand baseHi, Operand dynOff)
+            public RawBaseKey(Operand baseLo, Operand baseHi, Operand dynOff, bool isBindlessHandle = false)
             {
                 BaseLo = baseLo;
                 BaseHi = baseHi;
                 DynOff = dynOff;
+                IsBindlessHandle = isBindlessHandle;
             }
 
-            public bool Equals(RawBaseKey other) => SameOperand(BaseLo, other.BaseLo) && SameOperand(BaseHi, other.BaseHi) && SameOperand(DynOff, other.DynOff);
+            public bool Equals(RawBaseKey other) =>
+                IsBindlessHandle == other.IsBindlessHandle &&
+                SameOperand(BaseLo, other.BaseLo) &&
+                SameOperand(BaseHi, other.BaseHi) &&
+                SameOperand(DynOff, other.DynOff);
             public override bool Equals(object obj) => obj is RawBaseKey other && Equals(other);
-            public override int GetHashCode() => HashCode.Combine(OperandHash(BaseLo), OperandHash(BaseHi), OperandHash(DynOff));
+            public override int GetHashCode() => HashCode.Combine(IsBindlessHandle, OperandHash(BaseLo), OperandHash(BaseHi), OperandHash(DynOff));
+        }
+
+        // nxnative: Ampere bindless constant-buffer loads (InstEmitAmpere.ABindlessConstant) emit fresh SSA
+        // (handleLo << 4, ((handleHi << 4) | (handleLo >> 28)) & 0x1ffff) per instruction; canonicalize the key to
+        // the unshifted (handleLo, handleHi) so repeated loads sharing a handle coalesce onto one dmsh_raw_base.
+        // Requiring the 0x1ffff mask ensures we never alias a 49-bit bindless handle with an unmasked 64-bit shift.
+        private static bool TryMatchBindlessHandleBase(Operand baseLo, Operand baseHi, out Operand handleLo, out Operand handleHi)
+        {
+            handleLo = null;
+            handleHi = null;
+
+            baseLo = PeelCopy(baseLo);
+            baseHi = PeelCopy(baseHi);
+
+            if (baseLo is not { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.ShiftLeft } shlLo } ||
+                shlLo.GetSource(1) is not { Type: OperandType.Constant, Value: 4 })
+            {
+                return false;
+            }
+
+            Operand hLo = PeelCopy(shlLo.GetSource(0));
+
+            if (baseHi is not { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.BitwiseAnd } andHi })
+            {
+                return false;
+            }
+
+            Operand hiInner;
+            if (andHi.GetSource(1) is { Type: OperandType.Constant, Value: 0x1ffff })
+            {
+                hiInner = PeelCopy(andHi.GetSource(0));
+            }
+            else if (andHi.GetSource(0) is { Type: OperandType.Constant, Value: 0x1ffff })
+            {
+                hiInner = PeelCopy(andHi.GetSource(1));
+            }
+            else
+            {
+                return false;
+            }
+
+            static bool IsHandleLoShiftRight28(Operand op, Operand expectedHandleLo)
+            {
+                op = PeelCopy(op);
+                return op is { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.ShiftRightU32 } shr } &&
+                       shr.GetSource(1) is { Type: OperandType.Constant, Value: 28 } &&
+                       SameOperand(PeelCopy(shr.GetSource(0)), expectedHandleLo);
+            }
+
+            if (IsHandleLoShiftRight28(hiInner, hLo))
+            {
+                handleLo = hLo;
+                handleHi = Const(0);
+                return true;
+            }
+
+            if (hiInner is { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.BitwiseOr } orHi })
+            {
+                Operand a = PeelCopy(orHi.GetSource(0));
+                Operand b = PeelCopy(orHi.GetSource(1));
+                Operand other = null;
+
+                if (IsHandleLoShiftRight28(a, hLo))
+                {
+                    other = b;
+                }
+                else if (IsHandleLoShiftRight28(b, hLo))
+                {
+                    other = a;
+                }
+
+                if (other is { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.ShiftLeft } shlHi } &&
+                    shlHi.GetSource(1) is { Type: OperandType.Constant, Value: 4 })
+                {
+                    handleLo = hLo;
+                    handleHi = PeelCopy(shlHi.GetSource(0));
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static RawBaseKey MakeRawBaseKey(Operand baseLo, Operand baseHi, Operand dynOff, bool ampere)
+        {
+            if (ampere && TryMatchBindlessHandleBase(baseLo, baseHi, out Operand hLo, out Operand hHi))
+            {
+                return new RawBaseKey(hLo, hHi, dynOff, isBindlessHandle: true);
+            }
+            return new RawBaseKey(baseLo, baseHi, dynOff, isBindlessHandle: false);
         }
 
         private readonly struct RawLoadCandidate
@@ -1511,6 +1629,23 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 break;
             }
             return op;
+        }
+
+        private static Operand PeelZeroCarry(Operand hi, Operand sumLo)
+        {
+            hi = PeelZeroAdd(hi);
+            if (hi is { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.Add } add })
+            {
+                if (IsZeroCarryTerm(add.GetSource(1), sumLo))
+                {
+                    return PeelZeroAdd(add.GetSource(0));
+                }
+                if (IsZeroCarryTerm(add.GetSource(0), sumLo))
+                {
+                    return PeelZeroAdd(add.GetSource(1));
+                }
+            }
+            return hi;
         }
 
         private static bool IsUnsignedLtCarry(Operand cond, Operand sumLo, Operand termA, Operand termB)
@@ -1852,7 +1987,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     if (TryExtractAddConst(lo, out Operand p1BaseLo, out int p1K) &&
                         TryMatchHiCarry(hi, lo, p1BaseLo, Const(p1K), out Operand p1BaseHi))
                     {
-                        explicitP1.Add(new RawBaseKey(p1BaseLo, p1BaseHi, null));
+                        explicitP1.Add(MakeRawBaseKey(p1BaseLo, p1BaseHi, null, gtsContext.Ampere));
                         candidates.Add(new RawLoadCandidate(op, block, bi, order, accessBytes, 1, p1BaseLo, p1BaseHi, null, p1K));
                         continue;
                     }
@@ -1866,13 +2001,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         {
                             if (TryExtractAddConst(b, out Operand dynB, out int kB))
                             {
-                                explicitP2.Add(new RawBaseKey(a, p2BaseHi, dynB));
+                                explicitP2.Add(MakeRawBaseKey(a, p2BaseHi, dynB, gtsContext.Ampere));
                                 candidates.Add(new RawLoadCandidate(op, block, bi, order, accessBytes, 2, a, p2BaseHi, dynB, kB));
                                 continue;
                             }
                             if (TryExtractAddConst(a, out Operand dynA, out int kA))
                             {
-                                explicitP2.Add(new RawBaseKey(b, p2BaseHi, dynA));
+                                explicitP2.Add(MakeRawBaseKey(b, p2BaseHi, dynA, gtsContext.Ampere));
                                 candidates.Add(new RawLoadCandidate(op, block, bi, order, accessBytes, 2, b, p2BaseHi, dynA, kA));
                                 continue;
                             }
@@ -1882,8 +2017,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         }
                     }
 
-                    // Pattern 0: exact (lo, hi) + 0
-                    candidates.Add(new RawLoadCandidate(op, block, bi, order, accessBytes, 0, lo, hi, null, 0));
+                    // Pattern 0: exact (lo, hi) + 0 (peel trivial zero carry e.g. baseHi + (baseLo < baseLo ? 1 : 0))
+                    candidates.Add(new RawLoadCandidate(op, block, bi, order, accessBytes, 0, lo, PeelZeroCarry(hi, lo), null, 0));
                 }
             }
 
@@ -1899,12 +2034,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 RawBaseKey key;
                 if (c.Pattern == 1 || c.Pattern == 2)
                 {
-                    key = new RawBaseKey(c.BaseLo, c.BaseHi, c.DynOff);
+                    key = MakeRawBaseKey(c.BaseLo, c.BaseHi, c.DynOff, gtsContext.Ampere);
                 }
                 else if (c.Pattern == 3)
                 {
-                    RawBaseKey kAB = new(c.BaseLo, c.BaseHi, c.DynOff);
-                    RawBaseKey kBA = new(c.DynOff, c.BaseHi, c.BaseLo);
+                    RawBaseKey kAB = MakeRawBaseKey(c.BaseLo, c.BaseHi, c.DynOff, gtsContext.Ampere);
+                    RawBaseKey kBA = MakeRawBaseKey(c.DynOff, c.BaseHi, c.BaseLo, gtsContext.Ampere);
                     if (explicitP2.Contains(kAB))
                     {
                         key = kAB;
@@ -1915,12 +2050,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     }
                     else
                     {
-                        key = new RawBaseKey(PeelCopy(c.Op.GetSource(0)), PeelZeroAdd(c.Op.GetSource(1)), null);
+                        Operand p0Lo = PeelCopy(c.Op.GetSource(0));
+                        key = MakeRawBaseKey(p0Lo, PeelZeroCarry(c.Op.GetSource(1), p0Lo), null, gtsContext.Ampere);
                     }
                 }
                 else
                 {
-                    key = new RawBaseKey(c.BaseLo, c.BaseHi, null);
+                    key = MakeRawBaseKey(c.BaseLo, c.BaseHi, null, gtsContext.Ampere);
                 }
 
                 if (!byKey.TryGetValue(key, out List<RawLoadCandidate> list))
@@ -1933,7 +2069,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             foreach ((RawBaseKey key, List<RawLoadCandidate> list) in byKey)
             {
-                if (list.Count < 2)
+                // For bindless-CB handle groups, dmsh_raw_base + 2 LoadRawOff helpers costs more instructions/registers
+                // than 2 plain scalar lookups (e.g. standalone dynamic LDC.64 pairs); require >= 3 members to coalesce.
+                int minGroupSize = key.IsBindlessHandle ? 3 : 2;
+                if (list.Count < minGroupSize)
                 {
                     continue;
                 }
@@ -1981,12 +2120,42 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         used[j] = true;
                     }
 
-                    if (members.Count < 2)
+                    if (members.Count < minGroupSize)
                     {
                         continue;
                     }
 
-                    RawCoalesceGroup group = new(key.BaseLo, key.BaseHi, key.DynOff, minOff, maxOff, maxEnd, anchor.Op);
+                    // Pass the anchor's own address operands (shifted 49-bit base for bindless-CB handles, dominating anchor.Op).
+                    Operand groupBaseLo, groupBaseHi, groupDynOff;
+                    if (anchor.Pattern == 3)
+                    {
+                        if (key.DynOff == null)
+                        {
+                            groupBaseLo = PeelCopy(anchor.Op.GetSource(0));
+                            groupBaseHi = PeelZeroCarry(anchor.Op.GetSource(1), groupBaseLo);
+                            groupDynOff = null;
+                        }
+                        else if (SameOperand(anchor.DynOff, key.DynOff))
+                        {
+                            groupBaseLo = anchor.BaseLo;
+                            groupBaseHi = anchor.BaseHi;
+                            groupDynOff = anchor.DynOff;
+                        }
+                        else
+                        {
+                            groupBaseLo = anchor.DynOff;
+                            groupBaseHi = anchor.BaseHi;
+                            groupDynOff = anchor.BaseLo;
+                        }
+                    }
+                    else
+                    {
+                        groupBaseLo = anchor.BaseLo;
+                        groupBaseHi = anchor.BaseHi;
+                        groupDynOff = anchor.DynOff;
+                    }
+
+                    RawCoalesceGroup group = new(groupBaseLo, groupBaseHi, groupDynOff, minOff, maxOff, maxEnd, anchor.Op);
                     foreach (RawLoadCandidate m in members)
                     {
                         gtsContext.RawCoalesced[m.Op] = new RawCoalesceMember(group, m.Offset);
@@ -2066,8 +2235,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 return context.Load(StorageKind.StorageBuffer, mapBinding, Const(0), context.IAdd(entry, Const(word)));
             }
 
-            int[] cache = resourceManager.GetRawCacheMemory(gtsContext.HasGlobalWrite);
+            // Allocate Slot B before Slot A (see TryGenerateRawStorageOp).
             int[] cache2 = gtsContext.TwoEntryRawCache ? resourceManager.GetRawCacheMemory2(gtsContext.HasGlobalWrite) : null;
+            int[] cache = resourceManager.GetRawCacheMemory(gtsContext.HasGlobalWrite);
             int[] baseMem = resourceManager.GetRawBaseMemory();
 
             Operand baseLo = context.Load(StorageKind.LocalMemory, cache[0]);

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # The rewrites dmsh_build.py makes in a translated shader's MSL before it compiles it, where Metal or the translator falls short of what the Switch code does: precise
-# arithmetic (precise), warp-synchronous shared memory fences (tg_fence), 64-bit products (mul_extended), float atomic adds (float_add_msl), uniform words tested against constants, which the front end would
-# fold into switches (uniform_tests), Ampere's HMMA as simdgroup matrices (hmma_msl), first stores and shared-memory stores (first_store, shared_store_msl), threadgroup memory
+# arithmetic (precise), warp-synchronous shared memory fences (tg_fence), LDSM's barriers ordering device memory (ldsm_barriers), 64-bit products (mul_extended), float atomic adds (float_add_msl), uniform words tested against constants, which the front end would
+# fold into switches (uniform_tests), Ampere's HMMA as simdgroup matrices (hmma_msl), shared-memory stores (shared_store_msl), threadgroup memory
 # past Metal's limit (tg_spill), one copy of the raw global memory lookup's search (raw_noinline), texture gathers with offsets (gather_offsets), border colours Metal has no sampler state for (border_emu), a pixel shader's depth snapped to
-# its position (frag_z_snap), a discarded path's returns without output writes (discard_outputs), multiple conditional discards unified into one branch (discard_unify) and the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask). Functions of the MSL text and the library ABI only, with no build state,
+# its position (frag_z_snap), a discarded path's returns without output writes (discard_outputs), multiple conditional discards unified into one branch (discard_unify), the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask) and constant-value subgroup shuffles (const_subgroup_shuffle). Functions of the MSL text and the library ABI only, with no build state,
 # so tests import them. Part of the translation chain (dmsh_chain.FILES) and of every shader's cache key (dmsh_build.py CODE_FP).
 import bisect, collections, itertools, re
 import dmsh_abi as abi, dmsh_side
@@ -90,6 +90,26 @@ def tg_fence(src):
     if not m: return src
     return src[:m.end()] + '\n    ' + TG_FENCE + '\n' + src[block_end(src, m.end() - 1):]
 
+# LDSM's brackets. The translator puts a subgroup barrier before each matrix load's per-lane reads, so that the rows the other lanes stored have landed, and one after, so that
+# no lane's next store reaches the rows before every lane has read them (InstEmitAmpereTensor.ALdsm); spirv-cross writes both as simdgroup_barrier(mem_flags::mem_threadgroup).
+# On Apple's AGX1 GPUs (M1/M2 applegpu_g13s/g14s and A14-A16 g13p/g14p/g15p; verified with metal-tt 32023.922.4, macOS 27.2.1), Apple's GPU backend emits no hardware barrier
+# instruction for simdgroup_barrier(mem_flags::mem_threadgroup) (identical to mem_none) or for simdgroup/threadgroup atomic_thread_fence(mem_threadgroup), so a lane's next
+# store into the rows overtakes another lane's in-flight read. Tears of the Kingdom - Switch 2 Edition's movie network, second layer c6c355bcbd668eca (one SIMD group a
+# threadgroup, M2 Pro, macOS 27.2.1), run offline on a captured frame: its weight groups stage into the same bytes, and the first input rows' staging follows the last of them;
+# at the call sites of the multiplies 450 lane values of 215 threadgroups held, in place of the last group's weights, zero or the input data that staging had just stored there,
+# and 23 of those threadgroups wrote their channels 10 and 11 wrong for their whole life (12 of 12 runs wrong, 10 to 29 threadgroups each; the frame as the game ran it: 29,538
+# outputs; with the GPU busier every run had nearly every output 1-10 % off). Adding mem_flags::mem_device makes AGX1 emit the 2-byte memory fence `f5 96` at every barrier site
+# (without a threadgroup-wide `68 00` barrier or L2 flush; on M3+/A17+ g15s-g17s/g16p-g18p both forms emit zero barrier instructions): 0 of 154 runs wrong (with mem_device alone
+# 0 of 26; on the second bracket alone 0 of 61, on the first alone wrong in every run; threadgroup_barrier 0 of 9; a fence after it 8 to 10 of 25 wrong; dispatch time 4.70
+# against 4.68 ms). The flag order matches spirv-cross, tg_spill and dmsh_meshstage._device so spilled kernels do not duplicate mem_device. The scope stays the SIMD group's,
+# since a threadgroup_barrier is every thread's to reach and a warp may run an LDSM alone. These are the kernel text's: hmma_msl, which runs after this, writes its helper with
+# five simdgroup_barrier(mem_flags::mem_threadgroup) calls of its own (three post-read), left as they were since no run showed them failing
+LDSM_BARRIER = 'simdgroup_barrier(mem_flags::mem_threadgroup)'
+LDSM_BARRIER_DEVICE = 'simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup)'
+def ldsm_barriers(src):
+    """LDSM's brackets order device memory as well: on AGX1 (M1/M2, A14-A16) that emits the hardware memory fence `f5 96` so the barrier waits for in-flight reads (see the note above)"""
+    return src.replace(LDSM_BARRIER, LDSM_BARRIER_DEVICE) if LDSM_BARRIER in src else src
+
 # A float add to storage memory whose result nothing reads (RED.F32, InstEmitMemory EmitAtomicAddF32) reaches the MSL as a compare-and-swap loop on the word. Metal has
 # atomic_float on device memory (MSL 3.0, which the Mac's and the iPhone's deployment targets both compile at), but the translator cannot ask for it: its storage buffers are uint arrays,
 # and a float pointer to one is an OpBitcast that logical addressing forbids, which spirv-cross then writes as a reinterpret_cast of the loaded value, not its address. agl's
@@ -126,24 +146,23 @@ FLOAT_ADD_BOUND = re.compile(r'(?m)^(?P<ind> *)bool (?P<again>_\d+);\n(?P=ind)do
 FLOAT_ADD_SPARSE = re.compile(
     r'(?m)^(?P<ind> *)bool (?P<again>_\d+);\n(?P=ind)do\n(?P=ind)\{\n'
     r'(?P=ind)    bool (?P<c1>_\d+) = (?P<cond>[^;\n]+);\n'
-    r'(?P=ind)    ulong (?P<a1>_\d+) = dmsh_sparse_storage_address\((?P=c1), (?P<page>[^;\n]+)\);\n'
-    r'(?P=ind)    uint (?P<load>_\d+);\n'
-    r'(?P=ind)    if \((?P=a1) != 0ul\)\s*\{\s*(?P=load) = \*\(reinterpret_cast<device uint\*>\((?P=a1)\)\);\s*\}\s*else\s*\{\s*'
-    r'(?P=load) = (?P=c1) \? (?P<buf>\(\*\w+\.\w+\)\._m0)\[(?:(?P=c1) \? (?P<idx>[^:\n]+) : 0|(?P<bi>int\((?P=c1)\)))\] : 0u;\s*\}\n'
-    r'(?P=ind)    float (?P<old>_\d+) = as_type<float>\((?P=load)\);\n'
+    r'(?P=ind)    float (?P<old>_\d+) = as_type<float>\(dmsh_sparse_storage_load\((?P=c1), (?P<page>[^,\n]+, [^,\n]+), '
+    r'(?:(?P=c1) \? (?P<buf>\(\*\w+\.\w+\)\._m0)\[(?:(?P=c1) \? (?P<idx>[^:\n]+) : 0|(?P<bi>int\((?P=c1)\)))\] : 0u'
+    r'|select\(0u, (?P<bufs>\(\*\w+\.\w+\)\._m0)\[(?P=c1) \? (?P<idxs>[^:\n]+) : 0\], (?P=c1)\))\)\);\n'
     r'(?P=ind)    float (?P<sum>_\d+) = (?:(?P=old) \+ (?P<val>[^;\n]+)|spvFAdd\((?P=old), (?P<valp>[^;\n]+)\));\n'
     r'(?P=ind)    bool (?P<c2>_\d+) = (?P=cond);\n'
     r'(?P=ind)    uint (?P<want>_\d+) = as_type<uint>\((?P=old)\);\n'
     r'(?P=ind)    uint (?P<new>_\d+) = as_type<uint>\((?P=sum)\);\n'
     r'(?P=ind)    uint (?P<res>_\d+);\n(?P=ind)    if \((?P=c2)\)\s*\{\s*'
-    r'uint (?P<seen>_\d+);\s*do\s*\{\s*(?P=seen) = (?P=want);\s*\} while \(!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)&(?P=buf)'
+    r'uint (?P<seen>_\d+);\s*do\s*\{\s*(?P=seen) = (?P=want);\s*\} while \(!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)&(?P<buf2>\(\*\w+\.\w+\)\._m0)'
     r'\[(?:(?P=c2) \? (?P<idx2>[^:\n]+) : 0|(?P<bi2>int\((?P=c2)\)))\], &(?P=seen), (?P=new), memory_order_relaxed, memory_order_relaxed\) && (?P=seen) == (?P=want)\);\s*'
-    r'(?P=res) = (?P=seen);\s*\}\s*else\s*\{\s*(?P=res) = 0u;\s*\}\n'
-    r'(?P=ind)    ulong (?P<a2>_\d+) = dmsh_sparse_storage_address\((?P=c2), (?P=page)\);\n'
-    r'(?P=ind)    uint (?P<result>_\d+);\n(?P=ind)    if \((?P=a2) != 0ul\)\s*\{\s*'
+    r'(?P=res) = (?P=seen);\s*\}\s*else\s*\{\s*'
+    r'ulong (?P<a2>_\d+) = dmsh_sparse_storage_address\((?P=page)\);\s*'
+    r'uint (?P<result>_\d+);\s*if \((?P=a2) != 0ul\)\s*\{\s*'
     r'uint (?P<seen2>_\d+);\s*do\s*\{\s*(?P=seen2) = (?P=want);\s*\} while \(!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)\(reinterpret_cast<device uint\*>\((?P=a2)\)\), '
-    r'&(?P=seen2), (?P=new), memory_order_relaxed, memory_order_relaxed\) && (?P=seen2) == (?P=want)\);\s*(?P=result) = (?P=seen2);\s*\}\s*else\s*\{\s*(?P=result) = (?P=res);\s*\}\n'
-    r'(?P=ind)    uint (?P<found>_\d+) = (?P=result);\n(?P=ind)    (?P=again) = int\((?P=found)\) != as_type<int>\((?P=old)\);\n(?P=ind)\} while \((?P=again)\);\n')
+    r'&(?P=seen2), (?P=new), memory_order_relaxed, memory_order_relaxed\) && (?P=seen2) == (?P=want)\);\s*(?P=result) = (?P=seen2);\s*\}\s*else\s*\{\s*(?P=result) = 0u;\s*\}\s*'
+    r'(?P=res) = (?P=result);\s*\}\n'
+    r'(?P=ind)    uint (?P<found>_\d+) = (?P=res);\n(?P=ind)    (?P=again) = int\((?P=found)\) != as_type<int>\((?P=old)\);\n(?P=ind)\} while \((?P=again)\);\n')
 # Workaround for Apple's AGX3 GPU compiler defect (AIR-NT 32023.922, GitHub issue #2825): on M5 / M5 Pro (applegpu_g17g / g17s, macOS 26.x) and M5 iPad Pro / iPhone 17 (applegpu_g17g /
 # g18p, iOS 26.x), an inline atomic_fetch_add_explicit on a dispatch-uniform device atomic_float* hoists @llvm.agx3.disable.smashing.float into agc.main.constant_program, where GlobalISel
 # aborts MTLCompilerService with "cannot select". Calling atomic_fetch_add_explicit through a noinline leaf helper keeps the intrinsic out of the constant program while keeping hardware float atomics.
@@ -165,12 +184,13 @@ def float_add_msl(msl):
                 f"{m.group('ind')}}}\n{m.group('ind')}bool {m.group('again')} = false;\n")
     out = FLOAT_ADD_BOUND.sub(bound_sub, out)
     def sparse_sub(m):
-        idx = '1' if m['bi'] else m['idx']
-        if idx != ('1' if m['bi2'] else m['idx2']): return m[0]
+        buf = m['buf'] or m['bufs']
+        idx = '1' if m['bi'] else (m['idx'] or m['idxs'])
+        if buf != m['buf2'] or idx != ('1' if m['bi2'] else m['idx2']): return m[0]
         i, v = m['ind'], m['val'] or m['valp']
-        return (f"{i}if ({m['cond']})\n{i}{{\n{i}    dm_atomic_add_f32((device atomic_float*)&{m['buf']}[{idx}], {v});\n{i}}}\n"
-                f"{i}else\n{i}{{\n{i}    ulong {m['a1']} = dmsh_sparse_storage_address(false, {m['page']});\n"
-                f"{i}    if ({m['a1']} != 0ul) dm_atomic_add_f32(reinterpret_cast<device atomic_float*>({m['a1']}), {v});\n{i}}}\n"
+        return (f"{i}if ({m['cond']})\n{i}{{\n{i}    dm_atomic_add_f32((device atomic_float*)&{buf}[{idx}], {v});\n{i}}}\n"
+                f"{i}else\n{i}{{\n{i}    ulong {m['a2']} = dmsh_sparse_storage_address({m['page']});\n"
+                f"{i}    if ({m['a2']} != 0ul) dm_atomic_add_f32(reinterpret_cast<device atomic_float*>({m['a2']}), {v});\n{i}}}\n"
                 f"{i}bool {m['again']} = false;\n")
     if 'dmsh_sparse_storage_address' in out: out = FLOAT_ADD_SPARSE.sub(sparse_sub, out)
     if out == msl or '#define DM_ATOMIC_ADD_F32' in out: return out
@@ -536,10 +556,16 @@ static inline __attribute__((always_inline)) bool dm_lg_cap(thread uint& n, devi
     }}
     return false;
 }}
+// Metal 32023.922 on the M6 can generate a quadratic slowdown when an inline atomic
+// load shares a loop with device writes, even before the first poll.
+static __attribute__((noinline)) uint dm_lg_read_abort(device atomic_uint* abort)
+{{
+    return atomic_load_explicit(abort, memory_order_relaxed);
+}}
 static inline __attribute__((always_inline)) bool dm_lg_go(thread uint& n, device dm_loop_state& s, uint site)
 {{
     if (!dm_lg_cap(n, s, site)) return false;
-    return (n & {LOOP_ABORT_EVERY - 1}u) != 0u || atomic_load_explicit(s.abort, memory_order_relaxed) == 0u;
+    return (n & {LOOP_ABORT_EVERY - 1}u) != 0u || dm_lg_read_abort(s.abort) == 0u;
 }}
 '''
     return msl[:head.end()] + helper + msl[head.end():], sites
@@ -644,78 +670,6 @@ def hmma_msl(msl):
     for a, b, text in sorted(edits, key=lambda e: e[0], reverse=True):
         msl = msl[:a] + text + msl[b:]
     return msl
-
-# A store only the very first invocation of a dispatch makes (a compute shader's preamble: `if (-local.x == workgroup.x << log2(local size)) buffer[k] = value`). Hoian_Proc in Splatoon Raiders resets its append counter
-# that way, with the other invocations adding to the counter at their end, hundreds of instructions later. On the Switch the first workgroup starts ahead of them. Apple's GPUs start workgroups in no order: a workgroup that had appended before
-# the reset lost its plants to the next one's, a different few each frame, and they flickered. So the store leaves the shader and the host makes it, in order, before the dispatch (the reflection's first_store, nvn_mtl.m). Only this exact
-# condition counts: it holds for one invocation of a dispatch with a flat local size. The stores may come one guarded block at a time, and a value may be a local set under the same guard, as in
-# Mario Kart World's scenery lists (2ce9071c2f22d74f, 5fea9b7ddb30e8a8: `int a = -local; if (first) a = 1; int b = a; if (first) x[0] = 0; if (first) x[2] = b; ...`): the race took a different
-# block of trees out of the list at each rebuild. A guarded store left over that is not understood leaves the whole shader as it is. Returns the shader and [(storage binding's MSL name, word, value)]
-FIRST_STORE = re.compile(r'float (\w+) = as_type<float>\(gl_WorkGroupID\.x\);\s*float (\w+) = as_type<float>\(gl_LocalInvocationID\.x\);\s*int (\w+) = as_type<int>\(\1\) << (\d+);\s*'
-                         r'int (\w+) = ~as_type<int>\(\2\);\s*int (\w+) = \5 \+ 1;\s*bool (\w+) = \6 != \3;\s*')
-
-# A local size with rows: the same test on y and x, and workgroup z zero (Mario Kart World's 0823b08c2027a38d, local size 8x8)
-FIRST_STORE_2D = re.compile(r'float (\w+) = as_type<float>\(gl_WorkGroupID\.y\);\s*float (\w+) = as_type<float>\(gl_LocalInvocationID\.y\);\s*float (\w+) = as_type<float>\(gl_LocalInvocationID\.x\);\s*'
-                            r'float (\w+) = as_type<float>\(gl_WorkGroupID\.x\);\s*float (\w+) = as_type<float>\(gl_WorkGroupID\.z\);\s*'
-                            r'int (\w+) = as_type<int>\(\1\) << (\d+);\s*int (\w+) = ~as_type<int>\(\2\);\s*int (\w+) = \8 \+ 1;\s*bool (\w+) = \9 != \6;\s*'
-                            r'int (\w+) = as_type<int>\(\4\) << (\d+);\s*int (\w+) = ~as_type<int>\(\3\);\s*int (\w+) = \13 \+ 1;\s*bool (\w+) = \14 == \11;\s*'
-                            r'bool (\w+) = !\10;\s*bool (\w+) = \15 && \16;\s*bool (\w+) = (?:as_type<int>\(\5\) == 0|0 == as_type<int>\(\5\));\s*bool (\w+) = \18 && \17;\s*(?:bool (\w+) = !\19;\s*)?')
-
-def first_store(msl, local):
-    if not local or local[2:] != [1]: return msl, []
-    m = FIRST_STORE.search(msl)
-    if m:
-        if local[1] != 1 or 1 << int(m.group(4)) != local[0]: return msl, []
-        guard = r'!' + re.escape(m.group(7))
-    else:
-        m = FIRST_STORE_2D.search(msl)
-        if not m or 1 << int(m.group(7)) != local[1] or 1 << int(m.group(12)) != local[0]: return msl, []
-        guard = r'!' + re.escape(m.group(20)) if m.group(20) else re.escape(m.group(19))
-    held = re.compile(r'int (\w+) = \w+;\s*if \(%s\)\s*\{\s*\1 = (\d+);\s*\}\s*int (\w+) = \1;\s*' % guard)   # a local that holds a constant in the first invocation
-    # A plain store, or one guarded by TranslationFlags.MetalStorageBounds (c[27] length table): both hoist to the host's pre-dispatch write.
-    # For constant word 1, SPIRV-Cross simplifies OpSelect(c, 1, 0) to int(c); tying c to the bounds-check bool guarantees int(c) == 1 inside if (c).
-    s_plain = r'\(\*\w+\.(?P<pn>\w+)\)\._m0\[(?P<pw>\d+)\] = (?P<pv>\d+u|uint\(\w+\));\s*'
-    s_bound = (r'bool (?P<c>\w+) = [^;{}]+ < \(\*\w+\.\w+\)\._m0\[\d+\]\.[xyzw];\s*'
-               r'if \((?P=c)\)\s*\{\s*\(\*\w+\.(?P<bn>\w+)\)\._m0\[(?:(?P=c) \? (?P<bw>\d+) : 0|(?P<bi>int\((?P=c)\))|(?P<bd>\d+))\] = (?P<bv>\d+u|uint\(\w+\));\s*\}\s*')
-    stmt = re.compile(f'(?:{s_plain}|{s_bound})')
-    block_head = re.compile(r'if \(%s\)\s*\{\s*' % guard)
-    block_tail = re.compile(r'\}\s*')
-    plain = re.compile(r'int \w+ = [^;{}]*;\s*')   # arithmetic the compiler left between them
-    at, out, stores, values = m.end(), msl[:m.end()], [], {}
-    while True:
-        h = held.match(msl, at)
-        if h: values[h.group(3)] = int(h.group(2)); out += msl[at:h.end()]; at = h.end(); continue
-        bh = block_head.match(msl, at)
-        if bh:
-            pos, bstores = bh.end(), []
-            while True:
-                sm = stmt.match(msl, pos)
-                if not sm: break
-                n = sm.group('pn') or sm.group('bn')
-                w = 1 if sm.group('bi') else int(sm.group('pw') or sm.group('bw') or sm.group('bd'))
-                v = sm.group('pv') or sm.group('bv')
-                if v.endswith('u'): bstores.append((n, w, int(v[:-1])))
-                elif v[5:-1] in values: bstores.append((n, w, values[v[5:-1]]))
-                else: return msl, []
-                pos = sm.end()
-                # The sparse branch is the same store through a later page. The host's pre-dispatch fill already resolves the final address.
-                if sm.group('c') and (slot := re.fullmatch(r'cp_s(\d+)', n)):
-                    row = abi.SBLEN_SLOTS // 2 + int(slot[1])
-                    sparse = re.compile(
-                        r'ulong (?P<addr>_\d+) = dmsh_sparse_storage_address\(%s, uint\(%d\), \(\*spvDescriptorSet0\.cp_c%d\)\._m0\[%d\]\);\s*'
-                        r'if \((?P=addr) != 0ul\)\s*\{\s*\*\(reinterpret_cast<device uint\*>\((?P=addr)\)\) = %s;\s*\}\s*'
-                        r'(?:else\s*\{\s*\}\s*)?' % (sm.group('c'), w, abi.SBLEN_BANK, row, re.escape(v)))
-                    if fallback := sparse.match(msl, pos): pos = fallback.end()
-            bt = block_tail.match(msl, pos)
-            if bstores and bt:
-                stores.extend(bstores); at = bt.end(); continue
-            return msl, []
-        p = plain.match(msl, at)
-        if not p or held.match(msl, p.start()): break
-        out += msl[at:p.end()]; at = p.end()
-    rest = msl[at:]
-    if not stores or len(stores) > 4 or re.search(r'if \(%s\)' % guard, rest): return msl, []
-    return out + rest, stores
 
 # Shared memory byte and half-word stores (STS.U8 / STS.U16, and the bytes a task or mesh shader writes to its stage memory: its primitive indices and count) reach the MSL as calls of
 # dmsh_shared_store8_<id> / dmsh_shared_store16_<id>(byte offset, value, the shared memory array) (HelperFunctionManager.GenerateSharedStore). The translator's body is upstream Ryujinx's
@@ -851,16 +805,129 @@ def raw_noinline(msl, stage='cs'):
     attr = 'inline __attribute__((always_inline))' if stage == 'ms' else '__attribute__((noinline))'
     return RAW_FIND.sub(lambda m: '\nstatic ' + attr + '\n' + m.group(1), msl) if 'dmsh_raw_find' in msl else msl
 
-# Work around SIGBUS in Apple's mesh backend at the macOS 26.6 minimum (issue #2825).
-# Keep SPIRV-Cross helpers with subgroup inputs out of line. Ordinary inlining can still crash on these helpers.
-# SPIRV-Cross hands those inputs to helpers by reference (thread uint& gl_SubgroupInvocationID). Once out of line, Apple's backend (-O1 and up, 26.6 and 27.0 minimums)
-# reads gl_SubgroupInvocationID through that reference as one value for the whole SIMD group when one noinline helper passes it on to another: Ocarina of Time's
-# scan helpers then gave every lane the same exclusive prefix sum, its mesh shaders wrote out of their groups and the GPU hung or faulted after loading a save.
-# Pass them by value: they are SPIR-V Input builtins, never written, so a copy has the same meaning.
-MESH_SUBGROUP_HELPER = re.compile(r'(?m)^static inline __attribute__\(\(always_inline\)\)(?=\n\w+ \w+\([^\n]*\bgl_Subgroup\w*\b)')
-MESH_SUBGROUP_REF = re.compile(r'\bthread (\w+)& (gl_Subgroup\w+)\b')
-def mesh_subgroup_noinline(msl):
-    return MESH_SUBGROUP_REF.sub(r'\1 \2', MESH_SUBGROUP_HELPER.sub('static __attribute__((noinline))', msl))
+# Workaround for Apple's M1/M2 (G13/G14) Metal backend (#3524): a two-entry raw global memory helper that reads and writes its 10 or 12 caller-owned cache words
+# directly through thread uint& parameters renders wrong addresses once inlined on G13/G14 (Ocarina of Time's flat distant trees ac2f3feb11427426 / f85bb2e8d78b864c
+# and cream flower tips 4c7d6be5a7717c8d), regardless of Slot A/B declaration order (49406fa83 alone still failed on M2 Pro). Copying the cache references to local uints
+# on helper entry and writing them back before every return keeps the exact same semantics and 2-entry cache while changing LLVM SROA PHI promotion order so the helper-local
+# delta/skip PHIs precede the cache PHIs, which renders clean on M2 Pro. dmsh_raw_base (the coalescer, skipped on task/mesh stages) is left untouched.
+RAW_CACHE_HELPER = re.compile(
+    r'(?m)^(int|uint|float|void) (\w+)\(([^)\n]*\b(?:const )?device \w+& \w+(?:, (?:const )?device \w+& \w+)*(?:, thread uint& _\d+){10,12}[^)\n]*)\)\n\{\n'
+)
+def raw_cache_by_value(msl):
+    if 'dmsh_raw_find(' not in msl: return msl
+    out, pos = [], 0
+    for m in RAW_CACHE_HELPER.finditer(msl):
+        if m.group(2).startswith('dmsh_raw_base') or m.start() < pos: continue
+        end = msl.index('\n}\n', m.end()) + 1
+        body = msl[m.end():end]
+        if 'dmsh_raw_find(' not in body: continue
+        refs = re.findall(r'thread uint& (_\d+)', m.group(3))
+        if len(refs) not in (10, 12): continue
+        head = m.group(0)
+        for r in refs: head = re.sub(r'thread uint& ' + r + r'\b', 'thread uint& p' + r, head)
+        back = ' '.join(f'p{r} = {r};' for r in refs)
+        new_body = re.sub(r'(?m)^(\s+)return\b', rf'\1{back}\n\1return', body)
+        if m.group(1) == 'void':
+            tail_lines = [ln.strip() for ln in new_body.splitlines() if ln.strip()]
+            if not tail_lines or not tail_lines[-1].startswith('return'):
+                new_body = new_body + f'    {back}\n'
+        out.append(msl[pos:m.start()] + head + ''.join(f'    uint {r} = p{r};\n' for r in refs) + new_body)
+        pos = end
+    return ''.join(out) + msl[pos:]
+
+# Sized sparse storage helpers (Instructions.cs EmitSparseStorageHelpers): spirv-cross writes every SPIR-V function always_inline, ignoring SPIR-V's FunctionControlMask.
+# Forcing always_inline expands thousands of CFG diamonds into main0 on large loop-heavy shaders (Mario Kart World 1.8.0 a92b80b99ab276b9: 2,396 loads), hanging Apple's
+# Metal frontend (metalfe-32023.922.4) in LICMPass / MemorySSAUpdater::getPreviousDefRecursive (GitHub issue #3661). Dropping always_inline to plain static lets LLVM inline
+# the helper on normal shaders while keeping giant shaders outlined. Keep always_inline on mesh shaders to avoid Apple's M1/M2 MachineOperand::setReg crash (same as raw_noinline).
+# Gate the sparse page-table fallback behind dm_sparse_off (abi.SPARSE_OFF_FC): when the host specializes dm_sparse_off = true (every bounded storage binding fits in its direct
+# Metal buffer), each helper folds to a trivial return and LLVM eliminates every call and page-table branch (Witcher 3 Switch 2 9d12b8f75054a4a2: 244 calls, ~2.75x faster on M6).
+SPARSE_LIVE_FC = (f'constant bool dm_sparse_off [[function_constant({abi.SPARSE_OFF_FC})]];\n'
+                  'constant bool dm_sparse_live = !is_function_constant_defined(dm_sparse_off) || !dm_sparse_off;\n')
+SPARSE_STORAGE_HELPER = re.compile(
+    r'\nstatic(?: inline __attribute__\(\(always_inline\)\))?\n'
+    r'(\w+ dmsh_sparse_storage_(load|store|address)\(([^)]*)\)\n\{\n)'
+)
+def sparse_storage_inline(msl, stage='cs'):
+    if 'dmsh_sparse_storage_' not in msl: return msl
+    attr = ' inline __attribute__((always_inline))' if stage == 'ms' else ''
+    def sub(m):
+        head, kind, params = m.group(1), m.group(2), m.group(3)
+        end = m.end()
+        if msl[end:end + 28].lstrip().startswith('if (!dm_sparse_live)'):
+            return '\nstatic' + attr + '\n' + head
+        if kind == 'load':
+            parts = [p.strip() for p in params.split(',')]
+            ret = parts[-1].split()[-1] if len(parts) >= 4 else '0u'
+            guard = f'    if (!dm_sparse_live) return {ret};\n'
+        elif kind == 'store':
+            guard = '    if (!dm_sparse_live) return;\n'
+        else:
+            guard = '    if (!dm_sparse_live) return 0ul;\n'
+        return '\nstatic' + attr + '\n' + head + guard
+    out = SPARSE_STORAGE_HELPER.sub(sub, msl)
+    if 'dm_sparse_off' not in out:
+        k = out.index('\n', out.index('using namespace metal;')) + 1
+        out = out[:k] + SPARSE_LIVE_FC + out[k:]
+    return out
+
+# Workaround for Apple's M1/M2 (G13/G14) mesh compiler backend (Metal 32023.922, issues #2825, #2909, #3790):
+# passing a small-immediate constant (0, 1, 2, 0.0f, or the subnormal float bitcast of integer 2, 2.8025969e-45,
+# emitted by Instructions.cs GenerateShuffle as FP32) to simd_shuffle crashes applegpu-nt with SIGBUS in
+# llvm::MachineOperand::setReg (Ocarina of Time foliage meshes ac2f3feb11427426 at macOS 26.6 and 3953b535c839bc86,
+# a3c98f4d9ed1a8a4, f987b1d87956318b at macOS 26.6, 27.0 and 27.2). The earlier mesh_subgroup_noinline workaround
+# forced subgroup helpers out of line to perturb codegen, which Apple's M1/M2 mesh backend miscompiled at runtime
+# (Death Mountain Crater / Bolero of Fire GPU hangs and Hyrule Field flicker, issues #2909 and #3790).
+# For any compile-time scalar literal C, every active lane holds C and reading an inactive/out-of-range lane is
+# undefined in both SPIR-V and Metal, so spvSubgroupShuffle*(C, lane) / spvSubgroupBroadcast*(C[, lane]) simplifies
+# directly to C when the lane expression has no side effects.
+_SHFL_CALL = re.compile(r'\bspvSubgroup(?:Shuffle(?:Xor|Up|Down)?|Broadcast(?:First)?)\(')
+_SHFL_LITERAL = re.compile(
+    r'^(?:'
+    r'\(\s*-(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d*)?(?:[eE][-+]?\d+)?[fhFH]?)(?:[uU][lL]?|[lL][uU]?)?\s*\)'
+    r'|-?(?:\d+\.\d*|\.\d+)(?:[eE][-+]?\d+)?[fhFH]?'
+    r'|-?\d+[eE][-+]?\d+[fhFH]?'
+    r'|-?0[xX](?:[0-9a-fA-F]+\.[0-9a-fA-F]*|\.[0-9a-fA-F]+|[0-9a-fA-F]+)[pP][-+]?\d+[fhFH]?'
+    r'|-?(?:0[xX][0-9a-fA-F]+|\d+)(?:[uU][lL]?|[lL][uU]?)?'
+    r'|true|false)$'
+)
+_SHFL_PURE_CALLS = frozenset({'int', 'uint', 'short', 'ushort', 'char', 'uchar', 'long', 'ulong', 'bool', 'as_type', 'static_cast'})
+
+
+def _pure_shuffle_arg(expr):
+    if re.search(r'(?<![=!<>])=(?!=)|\+\+|--', expr): return False
+    return all(m.group(1) in _SHFL_PURE_CALLS for m in re.finditer(r'\b([A-Za-z_]\w*)\s*(?:<[A-Za-z0-9_ ,]+>)?\s*\(', expr))
+
+
+def const_subgroup_shuffle(msl):
+    """Fold spvSubgroupShuffle*(C, lane) and spvSubgroupBroadcast*(C[, lane]) to C for compile-time scalar literals C
+    and side-effect-free lane expressions. Returns msl unchanged when nothing folds."""
+    if 'spvSubgroup' not in msl: return msl
+    out, pos = [], 0
+    for m in _SHFL_CALL.finditer(msl):
+        if m.start() < pos: continue
+        depth, args, cur, i, n = 1, [], [], m.end(), len(msl)
+        while depth and i < n:
+            ch = msl[i]; i += 1
+            if ch == '(': depth += 1; cur.append(ch)
+            elif ch == ')':
+                depth -= 1
+                if depth == 0: args.append(''.join(cur).strip())
+                else: cur.append(ch)
+            elif ch == ',' and depth == 1:
+                args.append(''.join(cur).strip()); cur = []
+            else:
+                cur.append(ch)
+        if depth != 0: continue
+        unary = m.group(0).endswith('BroadcastFirst(')
+        if len(args) != (1 if unary else 2): continue
+        val = args[0]
+        if not _SHFL_LITERAL.match(val): continue
+        if not unary and not _pure_shuffle_arg(args[1]): continue
+        repl = f'({val})' if val.startswith('-') else val
+        out.append(msl[pos:m.start()]); out.append(repl); pos = i
+    if not out: return msl
+    out.append(msl[pos:])
+    return ''.join(out)
 
 GATHER4 = 'template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_gather4(T a, T b, T c, T d) { return vec<T, 4>(a, b, c, d); }\n'
 
